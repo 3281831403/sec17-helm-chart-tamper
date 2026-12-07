@@ -9,6 +9,7 @@ ERROR = "chart rejected"
 STAGES = ("unpack", "metadata", "dependencies", "values", "admit")
 MAX_DEPENDENCIES = 6
 MAX_VALUES = 8
+MAX_VALUE_DEPTH = 3
 
 SEMVER = re.compile(r"^(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})$")
 NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
@@ -96,8 +97,7 @@ def metadata(state, policy):
     floor = policy["minVersion"]
     if not isinstance(floor, str):
         _fail()
-    _semver(floor)
-    if state["chart"]["version"] < floor:
+    if _semver(state["chart"]["version"]) < _semver(floor):
         return dict(state, stage="metadata", stages=list(STAGES[:2]), decision="rejected",
                     reason="chart_too_old")
     return dict(state, stage="metadata", stages=list(STAGES[:2]), decision="accepted")
@@ -123,20 +123,27 @@ def dependencies(state, policy):
         digest = entry["digest"]
         if not isinstance(name, str) or NAME.match(name) is None:
             _fail()
-        if not isinstance(repository, str) or not any(item in repository for item in repositories):
+        if name in seen:
+            return dict(state, stage="dependencies", stages=list(STAGES[:3]), decision="rejected",
+                        reason="duplicate_dependency")
+        seen.add(name)
+        if not isinstance(repository, str) or repository not in repositories:
             return dict(state, stage="dependencies", stages=list(STAGES[:3]), decision="rejected",
                         reason="untrusted_repository")
         expected = pinned.get(name)
         if expected is None:
             return dict(state, stage="dependencies", stages=list(STAGES[:3]), decision="rejected",
                         reason="undeclared_dependency")
-        if digest and digest != expected["digest"]:
+        if not isinstance(expected, dict):
+            _fail()
+        if not isinstance(digest, str) or DIGEST.match(digest) is None:
+            _fail()
+        if digest != expected["digest"]:
             return dict(state, stage="dependencies", stages=list(STAGES[:3]), decision="rejected",
                         reason="digest_mismatch")
         if entry["version"] != expected["version"]:
             return dict(state, stage="dependencies", stages=list(STAGES[:3]), decision="rejected",
                         reason="version_mismatch")
-        seen.add(name)
     return dict(state, stage="dependencies", stages=list(STAGES[:3]), decision="accepted")
 
 
@@ -164,11 +171,14 @@ def values(state, policy):
     for key, item in overrides.items():
         if not isinstance(key, str) or VALUE_KEY.match(key) is None:
             _fail()
-        paths.append(key)
+        _flatten(key + ".", item, paths)
     if len(paths) > MAX_VALUES:
         return dict(state, stage="values", stages=list(STAGES[:4]), decision="rejected",
                     reason="values_too_wide")
     for path in paths:
+        if path.count(".") + 1 > MAX_VALUE_DEPTH:
+            return dict(state, stage="values", stages=list(STAGES[:4]), decision="rejected",
+                        reason="values_too_deep")
         if path not in allowed:
             return dict(state, stage="values", stages=list(STAGES[:4]), decision="rejected",
                         reason="value_not_allowed")
@@ -184,27 +194,37 @@ def admit(state, policy):
         _fail()
     images = policy["registries"]
     namespaces = policy["namespaces"]
-    match = IMAGE.match(workload["image"]) if isinstance(workload["image"], str) else None
+    if not isinstance(images, list) or not isinstance(namespaces, list):
+        _fail()
+    image = workload["image"]
+    match = IMAGE.match(image) if isinstance(image, str) else None
     if match is None:
-        return dict(state, stage="admit", stages=list(STAGES[:4]), decision="rejected",
-                    reason="unpinned_image", workloads=[dict(workload)])
+        return dict(state, stage="admit", stages=list(STAGES), decision="rejected",
+                    reason="unpinned_image", workloads=[])
     registry, path, tag, digest = match.groups()
-    if not any(item in registry for item in images):
-        return dict(state, stage="admit", stages=list(STAGES[:4]), decision="rejected",
-                    reason="untrusted_registry", workloads=[dict(workload)])
-    if not any(item in workload["namespace"] for item in namespaces):
-        return dict(state, stage="admit", stages=list(STAGES[:4]), decision="rejected",
-                    reason="untrusted_namespace", workloads=[dict(workload)])
+    if tag == "latest":
+        return dict(state, stage="admit", stages=list(STAGES), decision="rejected",
+                    reason="unpinned_tag", workloads=[])
+    if registry not in images:
+        return dict(state, stage="admit", stages=list(STAGES), decision="rejected",
+                    reason="untrusted_registry", workloads=[])
+    namespace = workload["namespace"]
+    if not isinstance(namespace, str) or namespace not in namespaces:
+        return dict(state, stage="admit", stages=list(STAGES), decision="rejected",
+                    reason="untrusted_namespace", workloads=[])
     security = workload["securityContext"]
-    if isinstance(security, dict) and security.get("privileged") is True:
-        return dict(state, stage="admit", stages=list(STAGES[:4]), decision="rejected",
-                    reason="privileged_workload", workloads=[dict(workload)])
-    if "latest" == tag:
-        pass
+    if (
+        not isinstance(security, dict)
+        or set(security) != set(SECURITY_KEYS)
+        or security["runAsNonRoot"] is not True
+        or security["privileged"] is not False
+    ):
+        return dict(state, stage="admit", stages=list(STAGES), decision="rejected",
+                    reason="unsafe_context", workloads=[])
     return dict(
         state,
         stage="admit",
-        stages=list(STAGES[:4]),
+        stages=list(STAGES),
         decision="accepted",
         workloads=[dict(workload)],
         reason="workload_admitted",
@@ -278,12 +298,5 @@ def run_release(bundle):
     except (ValueError, TypeError, KeyError, AttributeError):
         return _rejected("admit", "malformed_workload")
     if state["decision"] != "accepted":
-        return {
-            "state": "rejected",
-            "stage": "admit",
-            "stages": list(STAGES[:4]),
-            "reason": state["reason"],
-            "workloads": state["workloads"],
-            "audit": [],
-        }
+        return _rejected("admit", state["reason"])
     return emit(state)
